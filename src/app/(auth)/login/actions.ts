@@ -48,10 +48,38 @@ function getAdminClient() {
    تسجيل الدخول
 ============================================================ */
 
+function loginServiceUnavailable(
+  stage: "rate_limit" | "profile_lookup" | "auth",
+  statuses: (number | undefined)[] = [],
+) {
+  console.error("[AUTH] Login service unavailable", {
+    stage,
+    statuses: statuses.filter((status) => typeof status === "number"),
+  });
+
+  return {
+    success: false,
+    error: "خدمة تسجيل الدخول غير متاحة مؤقتًا. يرجى المحاولة لاحقًا.",
+  };
+}
+
 export async function loginWithUsernameOrEmail(
   identifier: string,
   password: string
 ) {
+  try {
+    return await performLogin(identifier, password);
+  } catch {
+    // Do not log raw exceptions, credentials, or request metadata.
+    console.error("[AUTH] Unexpected login error");
+    return {
+      success: false,
+      error: "حدث خطأ غير متوقع. يرجى المحاولة لاحقًا.",
+    };
+  }
+}
+
+async function performLogin(identifier: string, password: string) {
   const value =
     identifier.trim();
 
@@ -92,12 +120,20 @@ export async function loginWithUsernameOrEmail(
     }),
   ]);
 
+  // Fail closed if either RPC fails or returns an unexpected result.
   if (
     ipLimit.error ||
     accountLimit.error ||
-    ipLimit.data !== true ||
-    accountLimit.data !== true
+    typeof ipLimit.data !== "boolean" ||
+    typeof accountLimit.data !== "boolean"
   ) {
+    return loginServiceUnavailable("rate_limit", [
+      ipLimit.status,
+      accountLimit.status,
+    ]);
+  }
+
+  if (ipLimit.data !== true || accountLimit.data !== true) {
     return {
       success: false,
       error: "محاولات تسجيل الدخول كثيرة جدًا. حاول مرة أخرى بعد 15 دقيقة.",
@@ -120,6 +156,7 @@ export async function loginWithUsernameOrEmail(
     const {
       data,
       error,
+      status,
     } = await admin
       .from("users")
       .select("id, auth_user_id, email, is_active")
@@ -130,11 +167,7 @@ export async function loginWithUsernameOrEmail(
       .maybeSingle();
 
     if (error) {
-      return {
-        success: false,
-        error:
-          "تعذر التحقق من بيانات المستخدم.",
-      };
+      return loginServiceUnavailable("profile_lookup", [status]);
     }
 
     profile = data;
@@ -148,6 +181,7 @@ export async function loginWithUsernameOrEmail(
     const {
       data,
       error,
+      status,
     } = await admin
       .from("users")
       .select("id, auth_user_id, email, is_active")
@@ -158,11 +192,7 @@ export async function loginWithUsernameOrEmail(
       .maybeSingle();
 
     if (error) {
-      return {
-        success: false,
-        error:
-          "تعذر التحقق من بيانات المستخدم.",
-      };
+      return loginServiceUnavailable("profile_lookup", [status]);
     }
 
     profile = data;
@@ -217,6 +247,11 @@ export async function loginWithUsernameOrEmail(
     );
 
   if (authError) {
+    const status = authError.status;
+    if (status === undefined || status === 0 || status === 408 || status === 429 || status >= 500) {
+      return loginServiceUnavailable("auth", [status]);
+    }
+
     return {
       success: false,
       error:
